@@ -18,7 +18,7 @@ Glide asks for one permission, `storage`, to remember your settings. It makes no
 
 ## Dark mode
 - Switching expands as a circle from the button you clicked
-- A soft dark gray background (#22242a by default) instead of pure black; images and videos keep their real colors
+- A soft dark gray background (#22242a by default) instead of pure black; images and videos aren't inverted (they're only softened slightly along with the page)
 - **Auto dark** (pick one, **Off** by default):
   - Follow system: turns on for sites you haven't set manually when macOS or Windows switches to dark
   - Schedule: e.g. 19:00–07:00, can cross midnight; switches on time and re-checks right after the computer wakes

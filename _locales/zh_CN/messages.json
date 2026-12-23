@@ -92,7 +92,7 @@
     "message": "慢"
   },
   "pUnsupported": {
-    "message": "此页面不支持（浏览器内置页面或扩展商店）。"
+    "message": "在这里用不了。刚安装或更新过 Glide 的话，刷新网页就好；浏览器内置页面和扩展商店不支持。"
   },
   "pLocalFile": {
     "message": "本地文件"
@@ -104,7 +104,7 @@
     "message": "手动设置"
   },
   "pReturnAuto": {
-    "message": "恢复跟随系统"
+    "message": "恢复自动"
   },
   "pNativeDark": {
     "message": "网页本身是深色，已自动跳过"

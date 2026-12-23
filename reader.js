@@ -5,7 +5,7 @@
   const L = (k, subs) => { try { return chrome.i18n.getMessage(k, subs) || k; } catch { return k; } };
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-  const NEG = /comment|footer|footnote|sidebar|side-?bar|aside|nav|menu|share|social|related|recommend|advert|\bads?\b|ad-|promo|sponsor|popup|modal|cookie|subscribe|login|signin|breadcrumb|toolbar|widget|banner|rank|hot-?list|copyright/i;
+  const NEG = /comment|footer|footnote|sidebar|side-?bar|aside|nav(?!y|ail)|menu|share|social|related|recommend|advert|\bads?\b|promo|sponsor|popup|modal|cookie|subscribe|login|signin|breadcrumb|toolbar|widget|banner|\brank|hot-?list|copyright/i;
   const POS = /article|content|post|entry|main|body|text|story|topic|markdown|prose|detail/i;
   const KEEP_ATTR = new Set(['href', 'src', 'srcset', 'alt', 'title', 'colspan', 'rowspan', 'poster', 'controls']);
   const DROP = 'script,style,noscript,iframe,form,input,button,select,textarea,nav,aside,footer,svg,canvas,object,embed,[hidden],[aria-hidden="true"],[role="navigation"],[role="complementary"],[role="banner"]';
@@ -59,6 +59,9 @@
       const art = best.closest('article,[role="main"],main');
       if (art && textLen(art) < textLen(best) * 1.6) best = art;
     }
+    // 段落直接写在 <body> 下的简单网页：没有更好的容器时，用整个 body
+    const inBody = paras.reduce((n, p) => n + (p.parentElement === document.body ? textLen(p) : 0), 0);
+    if (inBody > 140 && inBody > (best ? textLen(best) : 0)) return document.body;
     return best && textLen(best) > 140 ? best : null;
   }
 
@@ -71,7 +74,7 @@
 
   /* ---------- 清理 ---------- */
   function clean(main, title) {
-    const node = main.cloneNode(true);
+    let node = main.cloneNode(true);
     // 克隆前先记住原图尺寸（克隆的 img 可能还没加载）
     const origImgs = main.querySelectorAll('img');
     node.querySelectorAll('img').forEach((img, i) => {
@@ -87,10 +90,12 @@
     node.querySelectorAll(DROP).forEach((el) => el.remove());
     node.querySelectorAll('*').forEach((el) => {
       if (!node.contains(el)) return;   // 祖先已经被删掉了
+      if (el.closest('pre,code')) return;   // 代码高亮的类名（如 token comment）不是评论区
       const s = (typeof el.className === 'string' ? el.className : '') + ' ' + (el.id || '');
       if (NEG.test(s) && !POS.test(s) && textLen(el) < 400) { el.remove(); return; }
     });
-    node.querySelectorAll('*').forEach((el) => {
+    // 正文容器自己也要清：它的类名（wrap、panel…）会撞上阅读页的样式
+    [node, ...node.querySelectorAll('*')].forEach((el) => {
       for (const a of [...el.attributes]) if (!KEEP_ATTR.has(a.name)) el.removeAttribute(a.name);
       if (el.tagName === 'A') {
         if (/^\s*javascript:/i.test(el.getAttribute('href') || '')) el.removeAttribute('href');   // 阅读页里不执行脚本链接
@@ -104,8 +109,15 @@
     // 去掉和标题重复的 h1、空元素
     node.querySelectorAll('h1').forEach((h) => { if (h.textContent.trim() === title) h.remove(); });
     node.querySelectorAll('div,span,p,section,li').forEach((el) => {
-      if (!el.textContent.trim() && !el.querySelector('img,video,picture,pre,br')) el.remove();
+      if (el.closest('pre')) return;                              // 代码里的空白就是缩进
+      const empty = el.tagName === 'SPAN' ? !el.textContent : !el.textContent.trim();   // 只含空格的 span 是词间距
+      if (empty && !el.querySelector('img,video,audio,picture,pre,br')) el.remove();
     });
+    if (node.tagName === 'BODY') {
+      const div = document.createElement('div');
+      div.append(...node.childNodes);
+      node = div;
+    }
     return node;
   }
 
@@ -334,7 +346,8 @@
     sh.querySelectorAll('[data-ff]').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.ff === prefs.ff)));
     sh.querySelectorAll('[data-rate]').forEach((b) => b.setAttribute('aria-checked', String(+b.dataset.rate === prefs.rate)));
   }
-  function savePrefs() { if (store) store.set({ [PREFS_KEY]: prefs }).catch(() => {}); }
+  // 扩展更新后，旧标签页里的 storage 调用会直接抛错（不是返回失败的 Promise），所以要 try
+  function savePrefs() { try { store.set({ [PREFS_KEY]: prefs }).catch(() => {}); } catch {} }
   function togglePanel(force) {
     if (!panelEl) return;
     const on = force === undefined ? !panelEl.classList.contains('open') : force;
@@ -359,14 +372,24 @@
     });
     sh.querySelector('.wrap').addEventListener('click', () => togglePanel(false));   // 点正文收起面板
     applyPrefs(sh);
-    if (store) store.get(PREFS_KEY).then((r) => {
-      if (r[PREFS_KEY]) { prefs = { ...prefs, ...r[PREFS_KEY] }; applyPrefs(sh); }
-    }).catch(() => {});
+    try {
+      store.get(PREFS_KEY).then((r) => {
+        if (r[PREFS_KEY]) { prefs = { ...prefs, ...r[PREFS_KEY] }; applyPrefs(sh); }
+      }).catch(() => {});
+    } catch {}
   }
 
   /* ---------- 朗读：系统语音，逐段读，高亮当前段落 ---------- */
   const synth = window.speechSynthesis;
-  const tts = { playing: false, items: [], i: 0, chunks: [], j: 0, current: null, lang: 'zh-CN', btn: null };
+  const tts = { playing: false, items: [], i: 0, chunks: [], j: 0, current: null, timer: 0, lang: 'zh-CN', btn: null };
+  // 可朗读的块。嵌套时（li 里还有 ul、div 里还有 p）每块只读自己的文字，不重复读里面的块
+  const SPEAK = 'h1,h2,h3,h4,h5,h6,p,li,blockquote,div,section,article,main,td,th,pre,table,figure';
+  function ownText(el) {
+    if (!el.querySelector(SPEAK)) return el.textContent || '';
+    const c = el.cloneNode(true);
+    c.querySelectorAll(SPEAK).forEach((x) => x.remove());
+    return c.textContent || '';
+  }
 
   function pickVoice(lang) {
     const all = synth.getVoices();
@@ -404,7 +427,7 @@
   }
   function loadItem() {
     const el = tts.items[tts.i];
-    tts.chunks = splitText(el.textContent || '');
+    tts.chunks = splitText(ownText(el));
     tts.j = 0;
     setSpeaking(el);
   }
@@ -441,10 +464,12 @@
     tts.playing = true;
     setPlayingUI(true);
     loadItem();
-    setTimeout(speakNext, 60);   // Chrome：cancel 后立刻 speak 偶尔会被吞掉
+    clearTimeout(tts.timer);           // 60ms 内连点时只保留最后一次，避免同一段读两遍
+    tts.timer = setTimeout(speakNext, 60);   // Chrome：cancel 后立刻 speak 偶尔会被吞掉
   }
   function pauseSpeech() {
     tts.playing = false;
+    clearTimeout(tts.timer);
     tts.current = null;
     synth.cancel();
     setPlayingUI(false);
@@ -459,9 +484,9 @@
     tts.btn = sh.querySelector('.play');
     if (!synth) { tts.btn.remove(); return; }
     const body = sh.querySelector('.body');
-    tts.items = [sh.querySelector('.title'), ...body.querySelectorAll('h2,h3,h4,p,li,blockquote')]
-      .filter((el) => !el.querySelector('p,li,blockquote') && (el.textContent || '').trim().length > 1);
-    const sample = tts.items.slice(0, 8).map((el) => el.textContent).join('');
+    tts.items = [sh.querySelector('.title'), ...body.querySelectorAll('h2,h3,h4,p,li,blockquote,div,section,article,main,td')]
+      .filter((el) => !el.closest('pre') && ownText(el).trim().length > (el.tagName === 'TD' ? 60 : 1));   // 表格里的短数据不读
+    const sample = tts.items.slice(0, 8).map(ownText).join('');
     const cjk = (sample.match(/[一-鿿]/g) || []).length;
     tts.lang = cjk > sample.length * 0.15 ? 'zh-CN' : (document.documentElement.lang || 'en-US');
     tts.i = 0;
@@ -482,7 +507,7 @@
     // 朗读时点某一段，就从那一段开始读
     body.addEventListener('click', (e) => {
       if (!tts.playing || e.target.closest('a')) return;
-      const k = tts.items.findIndex((el) => el.contains(e.target));
+      const k = tts.items.findLastIndex((el) => el.contains(e.target));   // 嵌套时取最里面的一块
       if (k >= 0) startAt(k);
     });
   }

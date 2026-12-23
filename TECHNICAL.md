@@ -43,7 +43,7 @@ glide/
 
 | 键 | 类型 | 写入方 | 说明 |
 | --- | --- | --- | --- |
-| `site:<domain>` | `{ on: boolean, src: string }` | content | 本网站手动选择的夜间状态。`src` 是写入标签页的随机 ID，用来忽略自己写入的回声。与自动规则一致时删除此键 |
+| `site:<domain>` | `{ on: boolean, src: string, native?: true }` | content | 本网站手动选择的夜间状态。`native` 表示打开时网页本身就是深色。`src` 是写入标签页的随机 ID，用来忽略自己写入的回声。与自动规则一致时删除此键 |
 | `tune:<domain>` | `{ brightness, never, dock?, dbl?, v: 2 }` | content | 按网站微调。`dock`/`dbl` 只在与全局默认不同时才存；全部为默认值时删除整个键 |
 | `autoMode` | `'system' \| 'schedule' \| 'off'` | popup | 自动夜间方式，缺省为 `off` |
 | `schedule` | `{ from: 'HH:MM', to: 'HH:MM' }` | popup | 定时区间，缺省 19:00–07:00 |
@@ -52,7 +52,7 @@ glide/
 | `dockDefault` | `boolean` | popup | 胶囊全局默认，缺省 `true` |
 | `dblTop` | `boolean` | popup | 双击回顶全局默认，缺省 `true` |
 | `readerPrefs` | `{ fs, mw, ff, rate }` | reader | 阅读模式排版与语速 |
-| `domainKeys` | `true` | background | 已完成主域名迁移的标记 |
+| `domainKeys` | `2`（1.5.0 为 `true`） | background | 已按哪一版主域名规则迁移过 |
 | `followSystem` | `boolean` | 旧版 | 1.4.0 及以前的「跟随系统」开关；只读兼容：没有 `autoMode` 且此值为 `true` 时按 `system` 处理 |
 
 **兼容处理**：1.4.0 会把 `dock: true` 无条件写入 `tune:*`，那并非用户选择。`setTune()` 读到没有 `v: 2` 标记且 `dock === true` 的记录时会忽略该字段，新写入的记录都带 `v: 2`。
@@ -62,13 +62,13 @@ glide/
 `glideDomain` 不带完整的公共后缀列表，用小规则覆盖常见情况：
 
 - IP 地址、`localhost`、没有点的主机名：原样返回；
-- 两字母国家顶级域、且倒数第二段是 `com / net / org / gov / edu / ac / co / or / ne …`（如 `co.uk`、`com.cn`、`ac.jp`）：取最后三段；
+- 两字母国家顶级域、且倒数第二段是通用后缀（`SECOND_LEVEL`：`com / net / org / gov / edu / ac / co …`）或该国特有后缀（`BY_COUNTRY`：如 `jp` 的 `ne / or`）：取最后三段。特有后缀按国家列，避免把 `ad.nl` 当成后缀；
 - 各人各站的托管平台（`github.io`、`vercel.app`、`netlify.app`、`pages.dev`、`blogspot.com` 等，见 `HOSTED`）：取最后三段；
-- 其他：取最后两段。
+- 其他，以及三段里第一段是 `www` 的（`www.gov.uk`）：取最后两段。
 
 需要支持新的托管平台时，把它加进 `domain.js` 的 `HOSTED`。
 
-**主域名迁移**：1.4.2 及以前按完整主机名存 `site:*` / `tune:*`。`background.js` 在 `runtime.onInstalled` 时把它们按主域名分组合并：优先用主域名本身的记录，其次 `www.`，再其次按名字排第一的；其余旧键删除。完成后写入 `domainKeys: true`，之后不再执行。
+**主域名迁移**：1.4.2 及以前按完整主机名存 `site:*` / `tune:*`。`background.js` 在 `runtime.onInstalled` 时把它们按主域名分组合并：优先用主域名本身的记录，其次 `www.`，再其次按名字排第一的；其余旧键删除。完成后写入 `domainKeys: RULES`。以后修改 `domain.js` 的规则时要把 `RULES` 加一，升级时会再合并一次。
 
 ## 4. 消息协议
 
@@ -110,8 +110,8 @@ popup 收不到回复（页面不支持内容脚本）时给 `body` 加 `na` 类
 整页只用浏览器原生、GPU 加速的 CSS 滤镜，不用 SVG 滤镜（大页面上 SVG 滤镜容易导致标签页崩溃）：
 
 ```css
-html.glide-dark { filter: invert(1) hue-rotate(180deg) [brightness(b)]; background-color: #fff }
-html.glide-dark :is(媒体元素) { filter: [brightness(1/b)] hue-rotate(180deg) invert(1) }   /* 反回来 */
+html.glide-dark { filter: invert(1) hue-rotate(180deg) [brightness(b)]; background-color: #fff; color-scheme: only light }
+html.glide-dark :is(媒体元素) { filter: [b > 1 时 brightness(1/b)] hue-rotate(180deg) invert(1) }   /* 反回来 */
 html.glide-dark :is(媒体) :is(媒体) { filter: none }                                          /* 避免嵌套重复反色 */
 ```
 
@@ -126,12 +126,19 @@ html.glide-dark :is(媒体) :is(媒体) { filter: none }                        
 2. 两层颜色需要写成"反色前"的值：`F(c) = H · (1 − c)`，其中 `H` 是 `hue-rotate(180deg)` 的 3×3 颜色矩阵；
 3. `lo = F(bg / fg)`，`hi = F(fg)`。
 
-按网站亮度 `b` 在页面滤镜末尾追加 `brightness(b)`，媒体元素先乘 `1/b` 再反色，从而保持原样。
+按网站亮度 `b` 在页面滤镜末尾追加 `brightness(b)`，`b > 1` 时媒体元素先乘 `1/b` 再反色，抵消调亮。`b < 1` 时不抵消：先乘 `1/b` 会让亮部溢出、丢细节，所以图片随页面一起变暗。
+
+`color-scheme: only light` 保证没写颜色、只声明支持深色的网页在强制白底上用深色文字，否则会白字白底。
+
+**顶层元素**：全屏元素、`dialog:modal`、`:popover-open` 由浏览器画在顶层，整页滤镜和混合层都影响不到。所以全屏的媒体去掉反色；弹窗自己加 `invert(p)`，`p = 1 − bg 的平均亮度`，用不完全的反色得到接近夜间底色的灰。
+
+**Shadow DOM**：页面样式进不了 shadow root。夜间模式打开时，`watchShadow()` 扫描全页并监听新增节点，给每个 shadow root 加上同一份 `shadowSheet`（`adoptedStyleSheets`）；样式以 `:host-context(html.glide-dark)` 为条件，关闭后自动失效。封闭的 shadow root 通过 `chrome.dom.openOrClosedShadowRoot` 访问，只查自定义元素。
 
 #### 5.1.2 明暗决策
 
 ```
-wanted = siteChoice !== null ? siteChoice : autoDark()
+wanted = siteChoice === null ? autoDark()
+       : siteChoice && (choiceNative || !pageNativeDark())
 autoDark = !tune.never && autoOn() && !pageNativeDark()
 autoOn   = mode === 'system'   ? matchMedia('(prefers-color-scheme: dark)').matches
          : mode === 'schedule' ? inSchedule()
@@ -141,11 +148,13 @@ autoOn   = mode === 'system'   ? matchMedia('(prefers-color-scheme: dark)').matc
 - `dark` 是唯一状态来源，点击时立即更新，不依赖 DOM（动画进行中 DOM 尚未改变）。
 - `ready` 之前（尚未读到存储）不做判断，避免页面闪烁。
 - `sync()` 在以下时机调用：读到存储后、`build()`（DOMContentLoaded，此时才能判断网页是否本身深色）、系统明暗变化、相关存储变化、定时模式下每 30 秒以及标签页重新可见时。
-- `save()`：手动切换后，若 `dark === autoDark()` 就删除 `site:*`，否则写入 `{ on, src: TAB }`。
+- `save()`：手动切换后，若 `dark === autoDark()` 就删除 `site:*`，否则写入 `{ on, src: TAB }`（在深色网页上打开时加 `native: true`）。
 
 #### 5.1.3 网页本身是否深色
 
-`pageNativeDark()` 临时去掉 `glide-dark` 类，依次读取 `body`、`html` 的计算背景色，取第一个不透明的颜色计算相对亮度，低于 0.4 判为深色。
+`pageNativeDark()` 临时去掉 `glide-dark` 类，依次读取铺满整页的容器（视口中心的元素里，宽度 ≥ 90% 视口、高度 ≥ 90% 文档的）、`body`、`html` 的计算背景色，取第一个不透明度 ≥ 0.5 的颜色计算相对亮度，低于 0.4 判为深色。都没写底色时，用系统颜色 `Canvas` 判断（识别 `color-scheme: dark`）。
+
+`watchPageTheme()` 监听 `html`、`body` 的属性变化，变化后 250ms 和 1200ms 各重新判断一次（第二次等颜色过渡结束）；页面 `load` 时也会判断。Glide 自己加减的 `glide-dark` 类不算变化。
 
 计算出的颜色可能是 `rgb()`，也可能是 `oklch()` / `lab()` / `color()`（例如 Tailwind v4 站点）。`rgb()` 直接解析；其他格式画到 1×1 画布上再用 `getImageData` 读出 RGB，避免把 `oklch(0.98 0 0)` 之类的浅色误判为深色。
 
@@ -164,7 +173,7 @@ autoOn   = mode === 'system'   ? matchMedia('(prefers-color-scheme: dark)').matc
 - 自定义元素 `<glide-dock>` + 开放 Shadow DOM，`:host { all: initial }` 隔离网页样式。
 - 夜间模式时胶囊也会被整页反色，所以 `:host(.glide-dark)` 下的颜色写的是"反色前"的值；`applyTheme()` 保证胶囊始终是 `<html>` 的最后一个子元素（在混合层之上）。
 - 显示逻辑：滚动（捕获阶段监听，rAF 节流）、鼠标进入感应区（rAF 节流）时显示；1.4 秒无操作且鼠标不在附近时隐藏；全屏时强制隐藏。
-- 按网站隐藏时直接对 host 设置 `display: none !important`。
+- 按网站隐藏时给 host 加 `site-off` 类（样式在全局样式表里；不要用内联 `!important`，会盖过打印时的隐藏规则）。
 
 #### 5.1.6 滚动容器识别
 
@@ -190,7 +199,8 @@ autoOn   = mode === 'system'   ? matchMedia('(prefers-color-scheme: dark)').matc
 2. 每段得分 `1 + 标点数 × 0.5 + min(字数/100, 3)`，分别加给父、祖父（½）、曾祖父（⅓）。
 3. 每个候选容器最终得分 `(累计分 + 类名/ID 权重) × (1 − 链接密度)`；类名命中 `NEG`（comment、sidebar、share、ad…）−25，命中 `POS`（article、content、post…）+25。
 4. 若最佳节点位于 `article / main / [role=main]` 内，且该语义容器文字量不超过最佳节点的 1.6 倍，则改用语义容器。
-5. 少于 140 字视为没有正文。
+5. 直接写在 `<body>` 下的段落文字更多时，用整个 `body`。
+6. 少于 140 字视为没有正文。
 
 标题优先级：`og:title` → 正文内 `h1` → 页面 `h1` → `document.title`。
 
@@ -201,7 +211,8 @@ autoOn   = mode === 'system'   ? matchMedia('(prefers-color-scheme: dark)').matc
 - 属性白名单：`href, src, srcset, alt, title, colspan, rowspan, poster, controls`；所有事件属性和 `style` 都被移除；
 - 链接改为绝对地址、新标签页打开；`javascript:` 链接去掉 `href`；
 - `video / audio` 强制加 `controls`（原站的自定义播放器已被去掉）；
-- 去掉与标题重复的 `h1` 和空元素。
+- 正文容器自己的属性也一并清掉（类名会撞上阅读页的样式）；
+- 去掉与标题重复的 `h1` 和空元素；`pre` / `code` 里的内容不按类名删除，空白也保留。
 
 #### 5.2.3 界面
 
@@ -211,7 +222,7 @@ autoOn   = mode === 'system'   ? matchMedia('(prefers-color-scheme: dark)').matc
 
 #### 5.2.4 朗读
 
-- `speechSynthesis` 逐段朗读：段落列表为标题 + `h2/h3/h4/p/li/blockquote` 中的叶子段落。
+- `speechSynthesis` 逐段朗读：段落列表为标题 + `h2/h3/h4/p/li/blockquote/div…` 中自己带文字的块；嵌套时每块只读自己的文字（`ownText`）。
 - 每段按句末标点切分，并合并为不超过 140 字的块（规避 Chrome 长语音中途停止的问题）。
 - 语言：前 8 段 CJK 字符占比 > 15% 用 `zh-CN`，否则用页面 `lang` 或 `en-US`。
 - 语音打分：常见主力语音 +4、本机语音 +2、默认语音 +1、趣味语音 −4。
@@ -246,7 +257,7 @@ autoOn   = mode === 'system'   ? matchMedia('(prefers-color-scheme: dark)').matc
 
 - 浅色普通网页、本身深色的网页、Tailwind v4（oklch 背景）网页上的自动夜间判断；
 - 内部滚动的网页应用（↑↓、双击回顶）；
-- 夜间模式下：图片视频原色、亮度滑块、胶囊与阅读页配色；
+- 夜间模式下：图片视频不反色（含 Shadow DOM）、全屏、模态弹窗、亮度滑块、胶囊与阅读页配色；
 - 阅读模式：中文文章、英文文章、含图片/代码/表格的文章、朗读与点段跳转；
 - 多个同站标签页的夜间状态同步；
 - `chrome://` 页面上设置面板的禁用提示。

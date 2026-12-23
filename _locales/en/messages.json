@@ -92,7 +92,7 @@
     "message": "Slow"
   },
   "pUnsupported": {
-    "message": "Glide can't run on this page (browser pages and the extension store)."
+    "message": "Glide can't run here. Just installed or updated it? Refresh the page. Browser pages and the extension store aren't supported."
   },
   "pLocalFile": {
     "message": "Local file"

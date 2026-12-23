@@ -25,13 +25,14 @@
   /* ---------- 夜间模式（全局样式） ---------- */
   const globalStyle = document.createElement('style');
   globalStyle.textContent = `
-    html.glide-dark{background-color:#fff!important}
+    html.glide-dark{background-color:#fff!important;color-scheme:only light!important}
     glide-tint{display:none!important}
     html.glide-dark > glide-tint{display:block!important;position:fixed!important;inset:0!important;
       margin:0!important;pointer-events:none!important;z-index:2147483646!important}
     html.glide-dark > glide-tint.lo{mix-blend-mode:multiply!important}
     html.glide-dark > glide-tint.hi{mix-blend-mode:screen!important}
-    html.glide-dark :is(${MEDIA}) :is(${MEDIA}){filter:none!important}
+    glide-dock{display:block!important}
+    glide-dock.site-off{display:none!important}
     @media print{glide-dock{display:none!important}}
   `;
   (document.head || root).appendChild(globalStyle);
@@ -52,11 +53,13 @@
     const top = [242, 244, 248].map((x) => x / 255);
     const fg = bg.map((b, i) => b + (top[i] - b) * text);          // 最亮的文字颜色
     const bgp = bg.map((b, i) => (fg[i] ? Math.min(1, b / fg[i]) : 0));
+    // 弹窗在浏览器顶层，混合层盖不到：用不完全的反色得到相近的底色（白 → bg 的平均亮度）
+    popupInvert = +(1 - (bg[0] + bg[1] + bg[2]) / 3).toFixed(3);
+    applyFilter();
     paletteStyle.textContent =
       `html.glide-dark > glide-tint.lo{background:${rgb(F(bgp))}!important}` +
       `html.glide-dark > glide-tint.hi{background:${rgb(F(fg))}!important}`;
   }
-  setPalette(DEFAULT_PALETTE);
 
   /* ---------- 按网站微调：亮度、不自动开启 ---------- */
   const TUNE = 'tune:' + SITE;
@@ -64,16 +67,65 @@
   // dock / dbl 只在和「所有网站默认」不同时才单独记；没记就用默认
   const DEFAULT_TUNE = { brightness: 1, never: false };
   let tune = { ...DEFAULT_TUNE };
+  let popupInvert = 1;
   const filterStyle = document.createElement('style');
   (document.head || root).appendChild(filterStyle);
   function applyFilter() {
     const b = Math.min(1.4, Math.max(0.6, +tune.brightness || 1));
-    // 整页：反色 → 回正色相 → 调亮度；图片视频：先抵消亮度，再反色回来，保持原样
+    // 整页：反色 → 回正色相 → 调亮度；图片视频再反色回来。
+    // 调亮时先抵消亮度；调暗时不抵消（先乘 1/b 会让亮部溢出、丢细节），图片跟着页面一起变暗
     const page = b === 1 ? FILTER : `${FILTER} brightness(${b})`;
-    const media = b === 1 ? FILTER : `brightness(${(1 / b).toFixed(4)}) hue-rotate(180deg) invert(1)`;
+    const media = b <= 1 ? FILTER : `brightness(${(1 / b).toFixed(4)}) hue-rotate(180deg) invert(1)`;
     filterStyle.textContent =
       `html.glide-dark{filter:${page}!important}` +
-      `html.glide-dark :is(${MEDIA}){filter:${media}!important}`;
+      `html.glide-dark :is(${MEDIA}){filter:${media}!important}` +
+      `html.glide-dark :is(${MEDIA}) :is(${MEDIA}){filter:none!important}` +
+      // 全屏元素和弹窗在顶层，不受整页滤镜影响：全屏的图片视频不再反色，弹窗自己反色
+      `html.glide-dark :is(${MEDIA}):is(:fullscreen,:fullscreen:not(html) *){filter:none!important}` +
+      `html.glide-dark :is(dialog:modal,:popover-open){filter:invert(${popupInvert}) hue-rotate(180deg)${b === 1 ? '' : ` brightness(${b})`}!important}`;
+    shadowSheet.replaceSync(
+      `:host-context(html.glide-dark) :is(${MEDIA}){filter:${media}!important}` +
+      `:host-context(html.glide-dark) :is(${MEDIA}) :is(${MEDIA}),` +
+      `:host-context(html.glide-dark :is(${MEDIA})) :is(${MEDIA}),` +
+      `:host-context(:fullscreen:not(html)) :is(${MEDIA}),:is(${MEDIA}):is(:fullscreen,:fullscreen *){filter:none!important}`);
+  }
+
+  /* ---------- Shadow DOM 里的图片视频 ----------
+     页面样式进不了 shadow root，要逐个加上同一份样式表。只在夜间模式打开时查找和监听 */
+  const shadowSheet = new CSSStyleSheet();
+  const seenRoots = new WeakSet();
+  let pendingNodes = new Set(), shadowTimer = 0;
+  const shadowOf = (el) => {
+    if (el.shadowRoot) return el.shadowRoot;
+    if (!el.localName.includes('-')) return null;
+    try { return chrome.dom.openOrClosedShadowRoot(el); } catch { return null; }
+  };
+  function scanShadow(node) {
+    if (node.nodeType === 1) {
+      if (node.localName.startsWith('glide-')) return;   // Glide 自己的界面另有配色
+      const sr = shadowOf(node);
+      if (sr) {
+        if (!seenRoots.has(sr)) { seenRoots.add(sr); sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, shadowSheet]; }
+        shadowObserver.observe(sr, { childList: true, subtree: true });
+        scanShadow(sr);
+      }
+    }
+    for (const el of node.querySelectorAll('*')) if (shadowOf(el) && !el.localName.startsWith('glide-')) scanShadow(el);
+  }
+  const shadowObserver = new MutationObserver((list) => {
+    for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1) pendingNodes.add(n);
+    if (!pendingNodes.size || shadowTimer) return;
+    shadowTimer = setTimeout(() => {
+      shadowTimer = 0;
+      const nodes = pendingNodes; pendingNodes = new Set();
+      for (const n of nodes) if (n.isConnected) scanShadow(n);
+    }, 200);
+  });
+  function watchShadow(on) {
+    shadowObserver.disconnect();
+    if (!on) return;
+    shadowObserver.observe(root, { childList: true, subtree: true });
+    scanShadow(root);
   }
   function setTune(t) {
     t = { ...(t || {}) };
@@ -83,7 +135,7 @@
     applyFilter();
     applyDock();
   }
-  applyFilter();
+  setPalette(DEFAULT_PALETTE);   // 同时会 applyFilter
 
   // 悬浮按钮相关的元素在 build() 里创建；提前声明，避免初始化阶段访问时报 TDZ 错误
   let host, dock, btnUp, btnDown, btnTheme, btnReader;
@@ -95,12 +147,14 @@
     if (on && !tintLo.isConnected) root.append(tintLo, tintHi);
     if (host && on && root.lastElementChild !== host) root.appendChild(host);   // 按钮始终在混合层之上
     root.classList.toggle('glide-dark', on);
+    watchShadow(on);
     if (host) refreshLook();
   };
   /* ---------- 明暗由谁决定 ----------
-     1. 这个网站手动选过 → 用手动的选择
-     2. 没选过 → 跟随系统：系统是深色、且网页本身不是深色时开启
-     手动切换后若恰好和"跟随系统"的结果一致，就清掉手动记录，继续跟随系统 */
+     1. 这个网站手动选过 → 用手动的选择。但同一主域名下本来就是深色的页面不反色，
+        除非就是在深色页面上手动打开的（记录里带 native）
+     2. 没选过 → 按自动规则（跟随系统 / 定时），网页本身是深色时跳过
+     手动切换后若恰好和自动规则的结果一致，就清掉手动记录，继续按自动规则 */
   const FOLLOW = 'followSystem';   // 旧版设置，读到 false 时当作"关闭"
   // 所有网站的默认：双击回顶部（dblTop）、显示按钮胶囊（dockDefault），都默认开
   const DBL = 'dblTop', DOCK_DEF = 'dockDefault';
@@ -108,7 +162,7 @@
   const dblOn = () => ('dbl' in tune ? !!tune.dbl : dblTop);
   const dockOn = () => ('dock' in tune ? !!tune.dock : dockDefault);
   function applyDock() {                     // 本网站不显示按钮胶囊：快捷键、阅读模式照常可用
-    if (host) host.style.setProperty('display', dockOn() ? 'block' : 'none', 'important');
+    if (host) host.classList.toggle('site-off', !dockOn());
   }
   const POS = 'dockPos';            // 按钮位置：br 右下 / bl 左下 / rm 右侧中间 / lm 左侧中间
   let pos = 'br';
@@ -121,6 +175,7 @@
   const sysDark = matchMedia('(prefers-color-scheme: dark)');
   const TAB = Math.random().toString(36).slice(2);   // 写入时带上，忽略自己写入的回声
   let siteChoice = null;   // null = 没手动选过
+  let choiceNative = false;   // 手动打开时，网页本身就是深色
   // 自动开启方式：system 跟随系统 / schedule 定时 / off 关闭
   const MODE = 'autoMode', SCHED = 'schedule';
   let mode = 'off';                  // 默认不自动开启夜间模式
@@ -134,10 +189,13 @@
   }
   // 没选过模式时默认关闭；旧版的「跟随系统」开关明确打开过的，仍按跟随系统处理
   const readMode = (r) => r[MODE] || (r[FOLLOW] === true ? 'system' : 'off');
-  const readSite = (v) => (v == null ? null : typeof v === 'object' ? !!v.on : !!v);
+  const readSite = (v) => {
+    siteChoice = v == null ? null : typeof v === 'object' ? !!v.on : !!v;
+    choiceNative = !!(v && v.native);
+  };
   const autoOn = () => (mode === 'system' ? sysDark.matches : mode === 'schedule' ? inSchedule() : false);
   const autoDark = () => !tune.never && autoOn() && !pageNativeDark();
-  const wanted = () => (siteChoice !== null ? siteChoice : autoDark());
+  const wanted = () => (siteChoice === null ? autoDark() : siteChoice && (choiceNative || !pageNativeDark()));
   const setFromOutside = (on) => {
     if (on === dark) return;
     dark = on;
@@ -146,18 +204,22 @@
   };
   let ready = false;   // 读到设置之前不做判断，避免闪一下
   const sync = () => { if (ready) setFromOutside(wanted()); };
+  // 扩展更新后，旧标签页里的 storage 调用会直接抛错（不是返回失败的 Promise）：忽略，按钮照常能用
+  const put = (k, v) => { try { (v === undefined ? store.remove(k) : store.set({ [k]: v })).catch(() => {}); } catch {} };
   const save = () => {
     if (dark === autoDark()) {
-      siteChoice = null;
-      if (store) store.remove(KEY).catch(() => {});
+      readSite(null);
+      put(KEY);
     } else {
-      siteChoice = dark;
-      if (store) store.set({ [KEY]: { on: dark, src: TAB } }).catch(() => {});
+      const v = { on: dark, src: TAB };
+      if (dark && pageNativeDark()) v.native = true;
+      readSite(v);
+      put(KEY, v);
     }
   };
   const resetSite = () => {
-    siteChoice = null;
-    if (store) store.remove(KEY).catch(() => {});
+    readSite(null);
+    put(KEY);
     sync();
   };
 
@@ -169,7 +231,7 @@
     store.get([KEY, FOLLOW, MODE, SCHED, PALETTE, TUNE, POS, DBL, DOCK_DEF]).then((r) => {
       dockDefault = r[DOCK_DEF] !== false;
       dblTop = r[DBL] !== false;
-      siteChoice = readSite(r[KEY]);
+      readSite(r[KEY]);
       setTune(r[TUNE]);
       mode = readMode(r);
       if (r[SCHED]) sched = { ...sched, ...r[SCHED] };
@@ -181,8 +243,7 @@
     chrome.storage.onChanged.addListener((ch) => {
       if (KEY in ch) {
         const v = ch[KEY].newValue;
-        if (v && v.src === TAB) return;   // 自己写的
-        siteChoice = readSite(v);         // 同一网站的其他标签页切换了
+        if (!v || v.src !== TAB) readSite(v);   // 同一网站的其他标签页切换了；自己写的不用再读
       }
       if (MODE in ch) mode = ch[MODE].newValue || 'off';
       if (SCHED in ch && ch[SCHED].newValue) sched = { ...sched, ...ch[SCHED].newValue };
@@ -280,6 +341,29 @@
     sync();          // 页面加载完后再判断一次：此时才能看出网页本身是不是深色
     refreshLook();
     update();
+    watchPageTheme();
+  }
+
+  /* 网页自己的深浅可能在加载后才定下来，或者被用户切换：<html>、<body> 的属性变了就重新判断 */
+  function watchPageTheme() {
+    const sig = () => [root, document.body].map((el) => el && [...el.attributes]
+      .map((a) => a.name + '=' + (a.name === 'class' ? a.value.replace(/\bglide-dark\b/, '').trim() : a.value)).join()).join('|');
+    let last = sig(), timers = [];
+    const recheck = () => { sync(); refreshLook(); };
+    const later = () => { timers.forEach(clearTimeout); timers = [250, 1200].map((ms) => setTimeout(recheck, ms)); };   // 第二次等颜色过渡放完
+    let queued = false;
+    const ob = new MutationObserver(() => {
+      if (queued) return;
+      queued = true;
+      setTimeout(() => {
+        queued = false;
+        const s = sig();
+        if (s !== last) { last = s; later(); }   // Glide 自己加减的类名不算
+      }, 100);
+    });
+    for (const el of [root, document.body]) if (el) ob.observe(el, { attributes: true });
+    later();
+    if (document.readyState !== 'complete') addEventListener('load', later, { once: true });
   }
 
   /* ---------- 外观：跟随页面明暗 ---------- */
@@ -306,19 +390,38 @@
   }
   function luminance(color) {
     const c = color && toRGBA(color);
-    if (!c || c.some(Number.isNaN) || c[3] === 0) return null;
-    return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
+    if (!c || c.some(Number.isNaN) || c[3] < 0.5) return null;   // 大半透明的不算底色
+    return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255 * c[3] + (1 - c[3]);
+  }
+  // 铺满整页的容器（很多网页应用把底色写在 #app 上，body 是透明或白色）。
+  // 高度要接近整个文档，首屏大图之类只占一段的不算
+  function pageWrappers() {
+    const h = Math.max(innerHeight, docEl().scrollHeight) * 0.9;
+    return document.elementsFromPoint(innerWidth / 2, innerHeight / 2).filter((el) => {
+      if (el === root || el === document.body || el.localName.startsWith('glide-')) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= innerWidth * 0.9 && r.height >= h;
+    });
+  }
+  // 什么底色都没写时，看浏览器画布的颜色（color-scheme: dark 的网页是深色）
+  function canvasColor() {
+    const el = document.createElement('glide-probe');
+    el.style.cssText = 'display:none;background-color:Canvas';
+    root.appendChild(el);
+    const c = getComputedStyle(el).backgroundColor;
+    el.remove();
+    return c;
   }
   // 网页本身是不是深色（读取网页自己的背景色，先临时去掉 Glide 的样式）
   function pageNativeDark() {
     const had = root.classList.contains('glide-dark');
     if (had) root.classList.remove('glide-dark');
-    let result = false;
-    for (const el of [document.body, root]) {
-      if (!el) continue;
-      const l = luminance(getComputedStyle(el).backgroundColor);
-      if (l !== null) { result = l < 0.4; break; }
+    let l = null;
+    for (const el of [...(document.body ? pageWrappers() : []), document.body, root]) {
+      if (el && (l = luminance(getComputedStyle(el).backgroundColor)) !== null) break;
     }
+    if (l === null) l = luminance(canvasColor());
+    const result = l !== null && l < 0.4;
     if (had) root.classList.add('glide-dark');
     return result;
   }
@@ -500,7 +603,7 @@
         if ('dock' in next && !!next.dock === dockDefault) delete next.dock;
         setTune({ ...next, v: 2 });
         const isDefault = tune.brightness === 1 && !tune.never && !('dock' in tune) && !('dbl' in tune);
-        if (store) (isDefault ? store.remove(TUNE) : store.set({ [TUNE]: { ...tune, v: 2 } })).catch(() => {});
+        put(TUNE, isDefault ? undefined : { ...tune, v: 2 });
         sync();
         reply(state());
       }
@@ -514,7 +617,7 @@
     return {
       host: location.hostname ? SITE : '',
       dark,
-      manual: siteChoice !== null,
+      manual: siteChoice !== null && siteChoice === dark,   // 手动打开过、但本页是深色而跳过的，不算
       nativeDark: pageNativeDark(),
       tune: { ...tune, dbl: dblOn(), dock: dockOn() },
       mode,
